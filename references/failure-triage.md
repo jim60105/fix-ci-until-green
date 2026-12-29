@@ -1,7 +1,6 @@
 # CI Failure Triage
 
-Turning a log excerpt into a root cause. The goal of every entry here is the *defect*, not the
-symptom the runner printed.
+Use these signatures to form hypotheses. Confirm each against the failing step and its inputs.
 
 ## Contents
 
@@ -16,13 +15,13 @@ symptom the runner printed.
 
 1. **Which job, which step.** A failure in `Set up Python` is a different class of problem from a
    failure in `Run tests`, even when both print `exit code 1`.
-2. **Read backwards from `##[error]`.** The annotation marks where the runner noticed; the cause is
-   above it.
+2. **Read backwards from `##[error]`.** The annotation marks where the runner noticed the
+   failure. Look earlier in the log for its cause.
 3. **Find the first failure, not the last.** A cascade of errors usually has one origin, and later
    errors are consequences of it.
-4. **Decide: code, config, or environment.** Code failures are in the diff. Config failures are in
-   `.github/workflows/`. Environment failures reproduce with an unchanged tree — check whether the
-   last green run had the same code (see `references/gh-cli.md`).
+4. **Distinguish code, configuration and environment.** Compare the source and workflow
+   inputs with the [last green run](gh-cli.md#comparing-against-the-last-green-run).
+   An unchanged tree can still have a race or depend on a floating runner image.
 
 ## Signature to root cause
 
@@ -32,10 +31,11 @@ symptom the runner printed.
 | `ModuleNotFoundError`, `Cannot find module`, `ImportError` | Dependency missing from the manifest, or an uncommitted file | Manifest/lockfile, or `git add` the file |
 | `error TS####`, `error[E####]`, `cannot find symbol` | Type or compile error not caught locally | The source; check whether the local toolchain version matches CI |
 | Lint or format failure (`ruff`, `eslint`, `clippy`, `gofmt`) | Formatter not run before commit, or a rule version bump | Run the project's formatter; if a rule changed, fix the code, not the rule |
-| `Could not resolve dependency`, `version solving failed`, `409/429` from a registry | Unpinned or conflicting dependency, or a lockfile that was not regenerated | The lockfile — regenerate it, do not hand-edit |
-| `permission denied` writing to a path | Container user mismatch, or a step running as the wrong user | Workflow YAML: permissions, or the container `USER` |
-| `Resource not accessible by integration`, `403` from the API | `GITHUB_TOKEN` lacks a scope | The `permissions:` block in the workflow or job |
-| `Bad credentials`, `401`, an empty value where a secret is expected | Secret absent, misnamed, or not exposed to fork PRs | Repo/environment settings — **user action**, stop and report |
+| `Could not resolve dependency`, `version solving failed` | Conflicting constraints or a stale lockfile | Correct the manifest and regenerate the lockfile with the project's package manager |
+| Registry `409` or `429` | Publication conflict or rate limit | Check the registry response, published version and retry headers |
+| `permission denied` writing to a path | Container user or filesystem ownership mismatch | Inspect the writable mount, path owner and container `USER` |
+| `Resource not accessible by integration`, `403` from the API | Insufficient token scope or event restrictions | Check the job's `permissions:` and fork policy. Ask before expanding access |
+| `Bad credentials`, `401`, an empty value where a secret is expected | Secret absent, misnamed, or unavailable to fork PRs | Check the binding without printing the value. Stop if repository settings need user action |
 | `no space left on device` | Runner disk exhausted by images or build artefacts | Free space in the workflow, or split the job |
 | `Cache not found`, unexpectedly slow steps | Cache key changed or the cache was evicted | Cache key definition; usually not the failure itself |
 | `##[error]The operation was canceled.` | Another job in the matrix failed under `fail-fast`, or `concurrency` cancelled the run | Triage the *other* job, then check whether its defect also hits this one |
@@ -44,51 +44,39 @@ symptom the runner printed.
 
 ## Runner-level failures
 
-These look like infrastructure. They are still defects with real fixes — the loop does not rerun
-them away.
+Check runner diagnostics and cancellation events before changing timeouts or resource limits.
 
-| Signal | What actually happened | Real fix |
+| Signal | Possible cause | Investigation or fix |
 |---|---|---|
-| `exit code 137` | OOM kill (SIGKILL) | Cut peak memory, lower test parallelism, shard the job, or use a larger runner |
-| `exit code 143` | SIGTERM — cancelled or timed out | Raise `timeout-minutes`, split the job, or fix the test that hangs |
+| `exit code 137` | SIGKILL, possibly from memory exhaustion | Confirm an OOM kill before reducing peak memory or parallelism, sharding tests or choosing a larger runner |
+| `exit code 143` | SIGTERM following cancellation or timeout | Check the event and elapsed time. Fix a hang, split the job or adjust `timeout-minutes` if justified |
 | `The job running on runner ... has exceeded the maximum execution time` | Job exceeded its timeout | Same as above; find what got slower rather than raising the limit blindly |
-| `The runner has received a shutdown signal` | Runner lost, or the whole run was cancelled | Check whether a `concurrency` group cancelled it — a newer push often did |
+| `The runner has received a shutdown signal` | Runner lost, or the whole run was cancelled | Check whether a newer push cancelled this run through its `concurrency` group |
 | Network timeouts to a registry or mirror | Unpinned network dependency in a hot path | Cache the artefact, pin the source, or add a bounded retry to that step |
-| Flaky-looking test that passes on retry | A real race, a time or ordering dependency, or shared state between tests | Fix the test's determinism — never mark it as allowed to fail |
+| Intermittent test failure | A race, a time or ordering dependency, or shared state between tests | Control time and isolate shared state. Keep the test required |
 
 ## Passes locally, fails in CI
 
 Work through this list before concluding the CI runner is at fault:
 
-- **Toolchain version** — CI pins a version the local machine does not have. Compare the `Set up ...`
-  step's resolved version against the local one.
-- **Case-sensitive filesystem** — a Linux runner rejects an import that macOS or Windows accepted.
-- **Clean checkout** — CI has no local build cache, no untracked file, no stale generated artefact.
-  Confirm every needed file is actually committed: `git status --ignored`.
-- **Shallow clone** — the default `fetch-depth: 1` breaks anything that reads git history, tags, or
-  a merge base.
-- **Environment variables** — a local `.env` or shell export that CI does not have.
-- **Locale and timezone** — runners default to UTC and `C`/`en_US.UTF-8`.
-- **Parallelism** — CI runs tests with different worker counts, exposing shared-state races.
-- **Test ordering** — a different seed or shard boundary exposes an inter-test dependency.
-- **Network egress** — the runner may not reach a host the local machine can.
+- **Toolchain version.** Compare each setup step's resolved version with the local one.
+- **Case-sensitive filesystem.** Compare import spelling with tracked filenames on a case-sensitive runner.
+- **Clean checkout.** Use `git status --ignored` to find local inputs missing from CI. Inspect restored caches for stale generated files.
+- **Shallow clone.** If the workflow uses `actions/checkout` with `fetch-depth: 1`, check whether a step needs history, tags or a merge base.
+- **Environment variables.** Compare variable names with local `.env` files or shell exports without disclosing values.
+- **Locale and timezone.** Check the runner's actual settings against local time and sorting assumptions.
+- **Parallelism.** Compare worker counts when investigating shared-state races.
+- **Test ordering.** Check whether a different seed or shard boundary exposes an inter-test dependency.
+- **Network egress.** Check whether the runner can reach the required host.
 
 ## Multiple jobs red at once
 
-The loop batches fixes, so the question is not "which failure do I fix first" but "how many of
-these can I fix in this push".
-
-- **Same error in every job** → one shared cause: a broken commit, a bad lockfile, or a workflow-level
-  mistake. Fix once, and all of them go green together.
-- **One matrix leg red, the rest green** → the leg's own axis is the variable. Diff its version, OS,
-  or service container against a passing leg.
-- **Different errors in different jobs** → independent causes. Fix them all in this push; they cannot
-  mask each other.
-- **One real failure plus several cancellations** → `fail-fast: true` cancelled the rest. The
-  cancelled jobs are **unknown, not passing**. Check whether the same defect hits them and fix that
-  too, rather than discovering it one run later.
-- **Steps after the failing step never ran** → their problems are still latent. Read them for
-  anything the current change would also break.
+- **Same error across jobs.** Look for a shared commit, lockfile or workflow input.
+- **One failing matrix leg.** Compare its versions, OS and service containers with a passing leg.
+- **Different errors.** Rule out a common upstream failure before batching independent fixes.
+- **Cancelled jobs.** Under `fail-fast: true`, check whether the initiating failure affects the
+  cancelled jobs too. Their results are unknown.
+- **Skipped steps.** Inspect their inputs for breakage caused by the same change.
 
 ## Green-washing anti-patterns
 
@@ -104,5 +92,4 @@ Refuse all of these unless the user explicitly asks for them, and say why:
 | Re-running until it happens to pass | Ships the race condition to production |
 | Committing a broad `# noqa` / `@ts-ignore` / `#[allow]` | Silences a class of errors to fix one instance |
 
-When the honest fix is genuinely out of scope, stop the loop and report it. A clear "this needs a
-token scope change you have to make" is worth more than a green badge over a broken build.
+When a fix requires access outside the task's scope, stop and report the missing permission.
